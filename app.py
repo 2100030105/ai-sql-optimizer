@@ -2,12 +2,61 @@ import streamlit as st
 import os
 from dotenv import load_dotenv
 from langchain_openrouter import ChatOpenRouter
+import sqlite3
+from datetime import datetime
 
 # ---------------- LOAD ENV ---------------- #
 load_dotenv()
 
 api_key = os.getenv("OPENROUTER_API_KEY")
+
+if not api_key:
+    st.error("❌ API Key not found. Please check your .env file")
+    st.stop()
+
 os.environ["OPENROUTER_API_KEY"] = api_key
+
+# ---------------- DATABASE ---------------- #
+def init_db():
+    conn = sqlite3.connect("chat.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_query TEXT,
+        ai_response TEXT,
+        time TEXT
+    )
+    """)
+
+    conn.commit()
+    conn.close()
+
+def save_chat(user_query, ai_response):
+    conn = sqlite3.connect("chat.db")
+    cursor = conn.cursor()
+
+    cursor.execute("""
+    INSERT INTO messages (user_query, ai_response, time)
+    VALUES (?, ?, ?)
+    """, (user_query, ai_response, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+
+    conn.commit()
+    conn.close()
+
+def get_history():
+    conn = sqlite3.connect("chat.db")
+    cursor = conn.cursor()
+
+    cursor.execute("SELECT user_query, ai_response, time FROM messages ORDER BY id DESC LIMIT 5")
+
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+# Initialize DB
+init_db()
 
 # ---------------- MODEL ---------------- #
 model = ChatOpenRouter(
@@ -15,44 +64,54 @@ model = ChatOpenRouter(
     temperature=0
 )
 
+# ---------------- HELPER ---------------- #
+def is_sql_query(text):
+    sql_keywords = ["select", "insert", "update", "delete", "create", "drop", "alter"]
+    text = text.lower()
+    return any(keyword in text for keyword in sql_keywords)
+
 # ---------------- FUNCTION ---------------- #
 def optimize_sql(user_input):
     prompt = f"""
-You are a Snowflake SQL expert.
+You are a professional SQL Optimization Assistant.
 
-Strict rules:
-- ALWAYS fully optimize the query
-- NEVER keep functions on columns in WHERE
-- ALWAYS remove subqueries using JOIN
-- NEVER use SELECT *
-- Convert date filters into ranges
+Your job:
+- Analyze the given SQL query
+- Improve performance
+- Follow best practices
 
-OUTPUT FORMAT (STRICT):
+Rules:
+- Replace SELECT * with required columns
+- Convert subqueries into JOINs if better
+- Suggest indexing where useful
+- Optimize WHERE conditions
+- Keep query clean and readable
+- Do NOT change the logic of the query
+
+If the input is NOT a valid SQL query:
+Respond politely and ask the user to provide a SQL query.
+
+Return output strictly in this format:
 
 OPTIMIZED_QUERY:
-<write fully optimized SQL query>
+<optimized SQL>
 
 IMPROVEMENTS:
-- Write 3 to 5 clear improvements explaining what was fixed
-- Each point must be meaningful and specific
+- point 1
+- point 2
 
 BEST_PRACTICES:
-- Write 3 to 5 Snowflake best practices
-- Keep them practical and performance-focused
+- point 1
+- point 2
 
-IMPORTANT:
-- DO NOT write the word "points"
-- DO NOT leave any section empty
-- ALWAYS generate real content
-
-Query:
+User Input:
 {user_input}
 """
+
     response = model.invoke([
         {"role": "user", "content": prompt}
     ])
     return response.content
-
 
 # ---------------- UI CONFIG ---------------- #
 st.set_page_config(page_title="SQL Optimizer", page_icon="📊", layout="wide")
@@ -92,17 +151,31 @@ st.markdown('<div class="title">⚡ AI-Powered SQL Optimization Assistant</div>'
 st.markdown('<div class="subtitle">Enhance performance with AI-driven insights</div>', unsafe_allow_html=True)
 
 # ---------------- INPUT ---------------- #
-user_input = st.text_area("📝 Enter your SQL query below:", height=200)
+user_input = st.text_area("📝 Enter your SQL query or message:", height=200)
 
 # ---------------- BUTTON ---------------- #
-if st.button("🚀 Optimize Query"):
+if st.button("🚀 Submit"):
 
     if not user_input.strip():
-        st.warning("⚠️ Please enter a SQL query")
+        st.warning("⚠️ Please enter something")
     else:
-        with st.spinner("Analyzing and optimizing your query..."):
+        with st.spinner("Processing..."):
 
-            response = optimize_sql(user_input)
+            # 🧠 Check if SQL
+            if not is_sql_query(user_input):
+                response = """
+👋 Hello! I am your SQL Optimization Assistant.
+
+I can help you improve SQL queries for better performance 🚀
+
+👉 Please enter a valid SQL query (SELECT, INSERT, UPDATE, etc.)
+and I will optimize it for you.
+"""
+            else:
+                response = optimize_sql(user_input)
+
+            # ✅ Save chat
+            save_chat(user_input, response)
 
             optimized = ""
             improvements = ""
@@ -132,27 +205,36 @@ if st.button("🚀 Optimize Query"):
                         optimized = rest
 
         # ---------------- OUTPUT ---------------- #
-
-        st.success("✅ Optimization Complete")
+        st.success("✅ Done")
 
         col1, col2 = st.columns(2)
 
-        # LEFT SIDE
+        # LEFT
         with col1:
             if optimized.strip():
                 st.markdown("### ⚡ Optimized Query")
                 st.code(optimized.strip(), language="sql")
 
-        # RIGHT SIDE
+        # RIGHT
         with col2:
             if improvements.strip():
                 st.markdown("### 🔧 Improvements")
                 st.markdown(improvements.strip())
 
             if best.strip():
-                st.markdown("### ❄️ Snowflake Best Practices")
+                st.markdown("### 📌 Best Practices")
                 st.markdown(best.strip())
 
-        # FALLBACK
+        # 👉 If not SQL → show full response
         if not optimized.strip():
             st.markdown(response)
+
+# ---------------- HISTORY ---------------- #
+st.markdown("### 🕘 Recent Queries")
+
+history = get_history()
+
+for q, r, t in history:
+    with st.expander(f"🕒 {t}"):
+        st.write("**You:**", q)
+        st.write("**Bot:**", r)
